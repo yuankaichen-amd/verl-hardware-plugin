@@ -11,6 +11,8 @@
 # each GPU taking up to PPO_MAX_TOKEN_LEN_PER_GPU tokens per micro-batch.
 # MaxText: PRIMUS_CONFIG=configs/qwen3_30b_a3b_maxtext_grpo.yaml TRAIN_BATCH_SIZE=8 PPO_MINI_BATCH_SIZE=8;
 # the mini-batch (prompts * ROLLOUT_N) must fill the YAML's compiled batch of 64 sequences.
+# CHECKPOINT_ENGINE=aqueduct (MaxText only) syncs each trainer GPU's own shard into vLLM with rocm_aqueduct
+# instead of the nccl engine's full tensors; it needs ROLLOUT_TP=8, one trainer GPU per vLLM rank.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,6 +28,16 @@ fi
 # Megatron YAMLs name the model in hf_path; MODEL_PATH overrides it and is required for MaxText.
 if [ -n "${MODEL_PATH:-}" ]; then
   EXTRA+=(actor_rollout_ref.model.path="${MODEL_PATH}")
+fi
+CHECKPOINT_ENGINE="${CHECKPOINT_ENGINE:-nccl}"
+if [ "${CHECKPOINT_ENGINE}" = aqueduct ]; then
+  ENGINE_KWARGS=actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.aqueduct
+  EXTRA+=(
+    +${ENGINE_KWARGS}.model="${AQUEDUCT_MODEL:-qwen3-30b-a3b}"
+    +${ENGINE_KWARGS}.rollout_tp="${ROLLOUT_TP:-4}"
+    +${ENGINE_KWARGS}.replicas=$((8 / ${ROLLOUT_TP:-4}))
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.weight_transfer_config.backend=aqueduct
+  )
 fi
 
 python3 -m verl_hardware_plugin.accelerators.rocm.launch "${PRIMUS_CONFIG}" \
@@ -47,7 +59,7 @@ python3 -m verl_hardware_plugin.accelerators.rocm.launch "${PRIMUS_CONFIG}" \
   actor_rollout_ref.rollout.gpu_memory_utilization="${ROLLOUT_GPU_MEMORY_UTILIZATION:-0.8}" \
   actor_rollout_ref.rollout.nnodes=1 \
   actor_rollout_ref.rollout.n_gpus_per_node=8 \
-  actor_rollout_ref.rollout.checkpoint_engine.backend=nccl \
+  actor_rollout_ref.rollout.checkpoint_engine.backend="${CHECKPOINT_ENGINE}" \
   actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=true \
   actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu="${MAX_TOKENS}" \
   data.train_files="${TRAIN_FILES:?set TRAIN_FILES}" \
