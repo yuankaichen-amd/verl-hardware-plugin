@@ -17,8 +17,9 @@ engine on the rollout side.
 
 Needs rocm_aqueduct installed where vLLM runs (it registers the vLLM backend through `vllm.general_plugins`), vLLM
 started with `weight_transfer_config={"backend": "aqueduct"}`, as many trainer GPUs as each replica's TP (Aqueduct's
-pairs layout), and a verl whose trainer worker honours `consumes_training_engine` and whose vLLM adapter takes
-`wire_format="weight_transfer"`.
+pairs layout), and a verl whose trainer worker honours `consumes_training_engine`, whose vLLM adapter takes
+`wire_format="weight_transfer"` and whose manager honours `needs_kv_cache_released`. A verl without the last one
+releases and restores the KV cache around every sync, which works but costs seconds.
 
 Args (engine_kwargs["aqueduct"]):
     model (str): Aqueduct's plan key, e.g. "qwen3-30b-a3b".
@@ -61,6 +62,9 @@ class AqueductCheckpointEngine(CheckpointEngine):
 
     consumes_training_engine = True
     wire_format = "weight_transfer"
+    # Each vLLM rank receives into one shard-sized buffer, which has to fit outside vLLM's
+    # gpu_memory_utilization; the KV cache then stays allocated across syncs.
+    needs_kv_cache_released = False
 
     def __init__(
         self,

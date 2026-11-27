@@ -109,6 +109,7 @@ def test_registered():
     assert CheckpointEngineRegistry.get("aqueduct") is aq.AqueductCheckpointEngine
     assert aq.AqueductCheckpointEngine.consumes_training_engine
     assert aq.AqueductCheckpointEngine.wire_format == "weight_transfer"
+    assert aq.AqueductCheckpointEngine.needs_kv_cache_released is False
 
 
 def test_each_rollout_worker_gets_its_replicas_config(jax):
