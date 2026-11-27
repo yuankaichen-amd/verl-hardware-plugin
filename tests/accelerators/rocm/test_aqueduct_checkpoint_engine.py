@@ -53,18 +53,32 @@ class _FakeJax(types.ModuleType):
 
 
 class _FakeSender:
-    """Aqueduct's sender as far as the engine sees it: JAX process 0 configures every copy."""
+    """Aqueduct's sender as far as the engine sees it: JAX process 0 configures every copy, at construction under
+    pairs and in `configure` under m2n."""
 
     built: list = []
 
     def __init__(self, fleet, model, rendezvous_dir, *, dtype, layout, one_comm):
-        self.fleet, self.options, self.sent = fleet, (model, dtype, layout, one_comm), []
-        if sys.modules["jax"].process_index() == 0:
-            for copy in fleet.sessions:
-                copy.create_transport(
-                    {"BACKEND": "amd", "MODEL": model, "COMM_UID": f"{copy.index:02x}" * 128, "TRAINERS": fleet.jax_tp}
-                )
+        self.fleet, self.options, self.sent, self.configured = fleet, (model, dtype, layout, one_comm), [], []
+        if layout == "pairs":
+            self._configure_copies("COMM_UID")
         _FakeSender.built.append(self)
+
+    def _configure_copies(self, id_key):
+        if sys.modules["jax"].process_index() == 0:
+            for copy in self.fleet.sessions:
+                copy.create_transport(
+                    {
+                        "BACKEND": "amd",
+                        "MODEL": self.options[0],
+                        id_key: f"{copy.index:02x}" * 128,
+                        "TRAINERS": self.fleet.jax_tp,
+                    }
+                )
+
+    def configure(self, params):
+        self.configured.append(params)
+        self._configure_copies("M2N_UID")
 
     def update_weights(self, params):
         self.sent.append(params)
@@ -79,20 +93,20 @@ def jax(monkeypatch):
     return fake
 
 
-def _engine():
-    return aq.AqueductCheckpointEngine(bucket_size=1 << 20, **KWARGS)
+def _engine(**overrides):
+    return aq.AqueductCheckpointEngine(bucket_size=1 << 20, **{**KWARGS, **overrides})
 
 
-def _prepare_all(jax):
+def _prepare_all(jax, **overrides):
     """Prepare every trainer worker, then every rollout worker, as the manager does; return engines and metadata."""
     trainers, rollouts, metadata = [], [], []
     for index in range(TRAINERS):
         jax.index, jax.initialized = index, True
-        trainers.append(_engine())
+        trainers.append(_engine(**overrides))
         metadata.append(trainers[-1].prepare())
     jax.initialized = False
     for _ in range(REPLICAS * TP):
-        rollouts.append(_engine())
+        rollouts.append(_engine(**overrides))
         metadata.append(rollouts[-1].prepare())
     return trainers, rollouts, metadata
 
@@ -171,3 +185,33 @@ def test_a_rollout_worker_without_a_config_refuses_to_receive(jax):
 def test_send_before_prepare_is_refused(jax):
     with pytest.raises(RuntimeError, match="prepare must run"):
         asyncio.run(_engine().send_weights(types.SimpleNamespace(session=None)))
+
+
+def _patch_training_session(monkeypatch, session):
+    from verl_hardware_plugin.accelerators.rocm.primus.maxtext import engine as maxtext_engine
+
+    monkeypatch.setattr(maxtext_engine, "training_session", lambda: session)
+
+
+def test_an_m2n_sender_configures_the_replicas_from_the_training_session_before_the_first_send(jax, monkeypatch):
+    session = types.SimpleNamespace(mesh="the actor's mesh", stacked_weights=lambda: {"decoder": {"w": 1}})
+    _patch_training_session(monkeypatch, session)
+    trainers, rollouts, metadata = _prepare_all(jax, layout="m2n")
+
+    first = _FakeSender.built[0]
+    assert first.options == ("qwen3-30b-a3b", "bfloat16", "m2n", False)
+    assert first.configured == [{"base.decoder.w": 1}] and first.fleet.mesh == "the actor's mesh"
+    _init_all(trainers, rollouts, metadata)
+    requests = [asyncio.run(engine.receive_weights(global_steps=1)) for engine in rollouts]
+    assert [request["init_info"]["config"]["M2N_UID"][:2] for request in requests] == ["00"] * TP + ["01"] * TP
+
+
+def test_m2n_without_a_training_session_is_refused(jax, monkeypatch):
+    _patch_training_session(monkeypatch, None)
+    with pytest.raises(RuntimeError, match="training session"):
+        _engine(layout="m2n").prepare()
+
+
+def test_an_unknown_layout_is_refused():
+    with pytest.raises(ValueError, match="'pairs' or 'm2n'"):
+        _engine(layout="blocks")

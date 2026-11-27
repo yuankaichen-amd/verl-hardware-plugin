@@ -208,3 +208,51 @@ def test_detach_worker_gets_maxtext_handlers():
     assert save(None) is None
     with pytest.raises(NotImplementedError, match="parameter_sync_step=1"):
         restore(None, None)
+
+
+def test_only_the_trainable_engine_is_this_processs_training_session(monkeypatch):
+    """aqueduct's m2n layout reads the actor's arrays through it; a reference model shares the process."""
+    import sys
+    import types
+
+    from verl_hardware_plugin.accelerators.rocm.primus.maxtext import engine as maxtext_engine
+
+    runtime = types.ModuleType("runtime")
+    runtime.MaxTextSession = lambda engine_config, model_config: object()
+    monkeypatch.setitem(sys.modules, "verl_hardware_plugin.accelerators.rocm.primus.maxtext.runtime", runtime)
+    monkeypatch.setattr(maxtext_engine, "_single_rank_group", lambda: None)
+    monkeypatch.setattr(maxtext_engine, "install_detach_handlers", lambda: None)
+    monkeypatch.setattr(maxtext_engine, "_training_session", None)
+
+    actor = maxtext_engine._MaxTextEngine(None, types.SimpleNamespace(forward_only=False), None, None)
+    reference = maxtext_engine._MaxTextEngine(None, types.SimpleNamespace(forward_only=True), None, None)
+    assert maxtext_engine.training_session() is None
+    actor.initialize()
+    reference.initialize()
+    assert maxtext_engine.training_session() is actor.session is not reference.session
+
+
+@pytest.mark.parametrize("world,local,split", [("8", "4", False), ("8", "8", True)])
+def test_a_trainer_over_several_nodes_autotunes_on_each_process(monkeypatch, world, local, split):
+    """Only JAX process 0 writes each node's compilation cache, so autotuning split across processes would leave
+    the nodes still compiling waiting on one that loaded the program."""
+    import os
+    import sys
+    import types
+
+    from verl_hardware_plugin.accelerators.rocm.primus.maxtext import params
+
+    adapter = types.ModuleType("maxtext_adapter")
+    adapter.MaxTextAdapter = lambda: types.SimpleNamespace(apply_env_defaults=lambda: None)
+    monkeypatch.setitem(sys.modules, "primus.backends.maxtext.maxtext_adapter", adapter)
+    monkeypatch.setattr(params, "ensure_primus_importable", lambda path: None)
+    monkeypatch.setattr(params, "maxtext_path", lambda config: None)
+    monkeypatch.setenv("WORLD_SIZE", world)
+    monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", local)
+    monkeypatch.setenv("XLA_FLAGS", "--xla_gpu_enable_latency_hiding_scheduler=true")
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.5")
+
+    params.prepare_jax_env(types.SimpleNamespace(mem_fraction=0.85, primus_path=None))
+    flags = os.environ["XLA_FLAGS"].split()
+    assert flags[0] == "--xla_gpu_enable_latency_hiding_scheduler=true"
+    assert ("--xla_gpu_shard_autotuning=false" not in flags) is split

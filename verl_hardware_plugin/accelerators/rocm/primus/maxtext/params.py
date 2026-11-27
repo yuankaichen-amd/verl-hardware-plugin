@@ -44,6 +44,12 @@ def maxtext_path(config) -> str | None:
     return path
 
 
+def _spans_nodes() -> bool:
+    """Whether verl placed this worker group's processes on more than one node."""
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    return world > int(os.environ.get("RAY_LOCAL_WORLD_SIZE", world))
+
+
 def prepare_jax_env(config) -> None:
     """Apply Primus' MaxText environment defaults, keeping memory free for the torch weight sync."""
     fraction = str(config.mem_fraction)
@@ -55,6 +61,11 @@ def prepare_jax_env(config) -> None:
     adapter.apply_env_defaults()
     # apply_env_defaults uses setdefault, so the fraction above wins.
     os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = fraction
+    if _spans_nodes():
+        # Each node keeps its own compilation cache, which only JAX process 0 writes. A node that
+        # loads a program from it skips the autotuning XLA splits across processes, and the other
+        # nodes, compiling, wait for its share forever.
+        os.environ["XLA_FLAGS"] = f"{os.environ.get('XLA_FLAGS', '')} --xla_gpu_shard_autotuning=false".strip()
     path = maxtext_path(config)
     if path:
         adapter.setup_backend_path(path)

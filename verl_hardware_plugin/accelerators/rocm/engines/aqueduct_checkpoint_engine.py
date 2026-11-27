@@ -16,10 +16,10 @@ engine on the rollout side.
   adapter turns into the backend's init, start, update and finish calls.
 
 Needs rocm_aqueduct installed where vLLM runs (it registers the vLLM backend through `vllm.general_plugins`), vLLM
-started with `weight_transfer_config={"backend": "aqueduct"}`, as many trainer GPUs as each replica's TP (Aqueduct's
-pairs layout), and a verl whose trainer worker honours `consumes_training_engine`, whose vLLM adapter takes
-`wire_format="weight_transfer"` and whose manager honours `needs_kv_cache_released`. A verl without the last one
-releases and restores the KV cache around every sync, which works but costs seconds.
+started with `weight_transfer_config={"backend": "aqueduct"}`, as many trainer GPUs as each replica's TP under the
+pairs layout (see `layout`), and a verl whose trainer worker honours `consumes_training_engine`, whose vLLM adapter
+takes `wire_format="weight_transfer"` and whose manager honours `needs_kv_cache_released`. A verl without the last
+one releases and restores the KV cache around every sync, which works but costs seconds.
 
 Args (engine_kwargs["aqueduct"]):
     model (str): Aqueduct's plan key, e.g. "qwen3-30b-a3b".
@@ -27,6 +27,11 @@ Args (engine_kwargs["aqueduct"]):
     replicas (int): vLLM replicas every sync reaches. Default 1.
     dtype (str): Wire dtype, "bfloat16" or "float8_e4m3fn". Default "bfloat16".
     expert_parallel (bool): Whether vLLM runs expert parallel. Default False.
+    layout (str): "pairs" (default) reshards on the trainer and sends trainer GPU k to vLLM rank k, so the trainer
+        GPUs must equal each replica's TP; it runs on any RCCL. "m2n" sends straight from the training split over
+        nccl_m2n, to any TP; it needs RCCL with nccl_m2n where both sides run (Dockerfile.maxtext builds it),
+        NCCL_M2N_LIBRARY, and cuMem and GIN on. The Qwen3-30B-A3B launcher picks m2n where the library is
+        installed and sets the rest.
 """
 
 from __future__ import annotations
@@ -49,6 +54,11 @@ def _on_trainer() -> bool:
     """A MaxText trainer worker runs JAX's distributed job; a rollout's checkpoint worker never imports JAX."""
     jax = sys.modules.get("jax")
     return jax is not None and jax.distributed.is_initialized()
+
+
+def _live_params(session) -> dict:
+    """The session's live arrays under the names Aqueduct's plan uses."""
+    return flatten_state({"base": session.stacked_weights()})
 
 
 @CheckpointEngineRegistry.register("aqueduct")
@@ -76,7 +86,10 @@ class AqueductCheckpointEngine(CheckpointEngine):
         replicas: int = 1,
         dtype: str = "bfloat16",
         expert_parallel: bool = False,
+        layout: str = "pairs",
     ):
+        if layout not in ("pairs", "m2n"):
+            raise ValueError(f"aqueduct: layout is 'pairs' or 'm2n', not {layout!r}")
         self.bucket_size = bucket_size
         self.is_master = is_master
         self.model = model
@@ -84,6 +97,7 @@ class AqueductCheckpointEngine(CheckpointEngine):
         self.replicas = int(replicas)
         self.dtype = dtype
         self.expert_parallel = bool(expert_parallel)
+        self.layout = layout
         self._sending: tuple[HandoffFleet, AqueductTransferEngine] | None = None
         self._config: dict | None = None  # a rollout worker's replica config, from build_topology
 
@@ -97,7 +111,19 @@ class AqueductCheckpointEngine(CheckpointEngine):
             fleet = HandoffFleet(
                 jax.device_count(), self.rollout_tp, copies=self.replicas, vllm_ep=self.expert_parallel
             )
-            sender = AqueductTransferEngine(fleet, self.model, "", dtype=self.dtype, layout="pairs", one_comm=True)
+            sender = AqueductTransferEngine(
+                fleet, self.model, "", dtype=self.dtype, layout=self.layout, one_comm=self.layout == "pairs"
+            )
+            if self.layout == "m2n":
+                # m2n reads each array's training split into the replicas' configs, which verl hands the
+                # rollout before the first send.
+                from verl_hardware_plugin.accelerators.rocm.primus.maxtext.engine import training_session
+
+                session = training_session()
+                if session is None:
+                    raise RuntimeError("aqueduct: the m2n layout needs this process's MaxText training session")
+                fleet.mesh = session.mesh
+                sender.configure(_live_params(session))
             self._sending = (fleet, sender)
         fleet, _ = self._sending
         configs = fleet.configs if jax.process_index() == 0 else None
@@ -136,10 +162,8 @@ class AqueductCheckpointEngine(CheckpointEngine):
         if self._sending is None:
             raise RuntimeError("aqueduct: prepare must run on this trainer worker before send_weights")
         fleet, sender = self._sending
-        session = weights.session
-        fleet.mesh = session.mesh
-        params = flatten_state({"base": session.stacked_weights()})
-        await asyncio.to_thread(sender.update_weights, params)
+        fleet.mesh = weights.session.mesh
+        await asyncio.to_thread(sender.update_weights, _live_params(weights.session))
 
     async def receive_weights(self, global_steps: int | None = None) -> dict:
         """The request verl's vLLM adapter drives; the weights land inside the vLLM workers."""

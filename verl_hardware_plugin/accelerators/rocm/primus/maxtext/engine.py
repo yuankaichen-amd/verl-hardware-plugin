@@ -24,6 +24,15 @@ from .batch import arrays_from_batch, maxtext_batch
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
+# This process's trainable session, for a checkpoint engine that reads its arrays before the first sync
+# (aqueduct's m2n layout); a forward-only engine, such as the reference model's, never sets it.
+_training_session = None
+
+
+def training_session():
+    """The session of this process's trainable MaxText engine, or None until it initializes."""
+    return _training_session
+
 
 class _MaxTextEngine(BaseEngine):
     def __init__(self, model_config, engine_config, optimizer_config, checkpoint_config):
@@ -38,8 +47,12 @@ class _MaxTextEngine(BaseEngine):
     def initialize(self):
         from .runtime import MaxTextSession
 
+        global _training_session
+
         self._own_group = _single_rank_group()
         self.session = MaxTextSession(self.engine_config, self.model_config)
+        if not self.engine_config.forward_only:
+            _training_session = self.session
         install_detach_handlers()
 
     @property

@@ -11,8 +11,13 @@
 # each GPU taking up to PPO_MAX_TOKEN_LEN_PER_GPU tokens per micro-batch.
 # MaxText: PRIMUS_CONFIG=configs/qwen3_30b_a3b_maxtext_grpo.yaml TRAIN_BATCH_SIZE=8 PPO_MINI_BATCH_SIZE=8;
 # the mini-batch (prompts * ROLLOUT_N) must fill the YAML's compiled batch of 64 sequences.
+# TRAINER_NNODES x TRAINER_GPUS_PER_NODE and ROLLOUT_NNODES x ROLLOUT_GPUS_PER_NODE size the two sides
+# (1 x 8 each by default); the rollout runs ROLLOUT_GPUS / ROLLOUT_TP vLLM replicas.
 # CHECKPOINT_ENGINE=aqueduct (MaxText only) syncs each trainer GPU's own shard into vLLM with rocm_aqueduct
-# instead of the nccl engine's full tensors; it needs ROLLOUT_TP=8, one trainer GPU per vLLM rank.
+# instead of the nccl engine's full tensors. AQUEDUCT_LAYOUT picks the wire:
+#   m2n    nccl_m2n sends from the training split to any ROLLOUT_TP. The default where NCCL_M2N_LIBRARY names
+#          the library (Dockerfile.maxtext builds it); every Ray worker then gets the RCCL settings it needs.
+#   pairs  the default elsewhere: trainer GPU k sends to vLLM rank k, so the trainer GPUs must equal ROLLOUT_TP.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,6 +25,11 @@ PRIMUS_CONFIG="${PRIMUS_CONFIG:-${HERE}/configs/qwen3_30b_a3b_megatron_grpo.yaml
 MAX_PROMPT_LENGTH="${MAX_PROMPT_LENGTH:-1024}"
 MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-4096}"
 MAX_TOKENS=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))
+TRAINER_NNODES="${TRAINER_NNODES:-1}"
+TRAINER_GPUS_PER_NODE="${TRAINER_GPUS_PER_NODE:-8}"
+ROLLOUT_NNODES="${ROLLOUT_NNODES:-1}"
+ROLLOUT_GPUS_PER_NODE="${ROLLOUT_GPUS_PER_NODE:-8}"
+ROLLOUT_TP="${ROLLOUT_TP:-4}"
 
 EXTRA=()
 if [ -n "${RAY_ADDRESS:-}" ]; then
@@ -31,13 +41,26 @@ if [ -n "${MODEL_PATH:-}" ]; then
 fi
 CHECKPOINT_ENGINE="${CHECKPOINT_ENGINE:-nccl}"
 if [ "${CHECKPOINT_ENGINE}" = aqueduct ]; then
+  if [ -z "${AQUEDUCT_LAYOUT:-}" ]; then
+    AQUEDUCT_LAYOUT=pairs
+    if [ -f "${NCCL_M2N_LIBRARY:-}" ]; then AQUEDUCT_LAYOUT=m2n; fi
+  fi
   ENGINE_KWARGS=actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.aqueduct
   EXTRA+=(
     +${ENGINE_KWARGS}.model="${AQUEDUCT_MODEL:-qwen3-30b-a3b}"
-    +${ENGINE_KWARGS}.rollout_tp="${ROLLOUT_TP:-4}"
-    +${ENGINE_KWARGS}.replicas=$((8 / ${ROLLOUT_TP:-4}))
+    +${ENGINE_KWARGS}.rollout_tp="${ROLLOUT_TP}"
+    +${ENGINE_KWARGS}.replicas=$((ROLLOUT_NNODES * ROLLOUT_GPUS_PER_NODE / ROLLOUT_TP))
+    +${ENGINE_KWARGS}.layout="${AQUEDUCT_LAYOUT}"
     +actor_rollout_ref.rollout.engine_kwargs.vllm.weight_transfer_config.backend=aqueduct
   )
+  if [ "${AQUEDUCT_LAYOUT}" = m2n ]; then
+    # nccl_m2n needs RCCL's cuMem path, and GIN for the GPU-initiated sends between nodes. Only m2n gets
+    # them: the pairs reshard between processes on a host faults with cuMem on. Quoted, since Ray's
+    # env_vars take strings only.
+    for kv in NCCL_CUMEM_ENABLE=1 NCCL_DMABUF_ENABLE=1 NCCL_ENV_PLUGIN=none NCCL_GIN_ENABLE=1 NCCL_GIN_TYPE=2; do
+      EXTRA+=("+ray_kwargs.ray_init.runtime_env.env_vars.${kv%%=*}='${kv#*=}'")
+    done
+  fi
 fi
 
 python3 -m verl_hardware_plugin.accelerators.rocm.launch "${PRIMUS_CONFIG}" \
@@ -55,10 +78,10 @@ python3 -m verl_hardware_plugin.accelerators.rocm.launch "${PRIMUS_CONFIG}" \
   actor_rollout_ref.rollout.name=vllm \
   actor_rollout_ref.rollout.mode=async \
   actor_rollout_ref.rollout.n="${ROLLOUT_N:-8}" \
-  actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP:-4}" \
+  actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP}" \
   actor_rollout_ref.rollout.gpu_memory_utilization="${ROLLOUT_GPU_MEMORY_UTILIZATION:-0.8}" \
-  actor_rollout_ref.rollout.nnodes=1 \
-  actor_rollout_ref.rollout.n_gpus_per_node=8 \
+  actor_rollout_ref.rollout.nnodes="${ROLLOUT_NNODES}" \
+  actor_rollout_ref.rollout.n_gpus_per_node="${ROLLOUT_GPUS_PER_NODE}" \
   actor_rollout_ref.rollout.checkpoint_engine.backend="${CHECKPOINT_ENGINE}" \
   actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=true \
   actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu="${MAX_TOKENS}" \
@@ -69,8 +92,8 @@ python3 -m verl_hardware_plugin.accelerators.rocm.launch "${PRIMUS_CONFIG}" \
   data.max_response_length="${MAX_RESPONSE_LENGTH}" \
   data.truncation=left \
   data.filter_overlong_prompts=false \
-  trainer.nnodes=1 \
-  trainer.n_gpus_per_node=8 \
+  trainer.nnodes="${TRAINER_NNODES}" \
+  trainer.n_gpus_per_node="${TRAINER_GPUS_PER_NODE}" \
   trainer.project_name="${PROJECT_NAME:-verl_rocm_primus}" \
   trainer.experiment_name="${EXPERIMENT_NAME:-qwen3_30b_a3b_grpo_async}" \
   trainer.total_epochs=100 \

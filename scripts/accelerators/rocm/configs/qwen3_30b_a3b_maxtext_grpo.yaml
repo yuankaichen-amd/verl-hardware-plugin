@@ -1,4 +1,4 @@
-# Qwen3-30B-A3B GRPO with the Primus MaxText (JAX) trainer on one 8-GPU node.
+# Qwen3-30B-A3B GRPO with the Primus MaxText (JAX) trainer on 8 GPUs, on one node or spread over several.
 #   python -m verl_hardware_plugin.accelerators.rocm.launch qwen3_30b_a3b_maxtext_grpo.yaml ...
 # verl runs one JAX process per GPU (hardware: gpu_multiprocess is set by the engine).
 # A training mini-batch is num_devices * per_device_batch_size * gradient_accumulation_steps
@@ -29,6 +29,10 @@ modules:
       enable_checkpointing: false
       async_checkpointing: false
 
+      # One mesh over all the trainer GPUs, on however many nodes. MaxText would otherwise count each
+      # node as a slice, so dcn_data_parallelism would split the experts over one node's GPUs and run
+      # out of memory.
+      num_slices: 1
       dcn_data_parallelism: -1
       dcn_fsdp_parallelism: 1
       ici_fsdp_parallelism: 1
