@@ -28,10 +28,11 @@ Args (engine_kwargs["aqueduct"]):
     dtype (str): Wire dtype, "bfloat16" or "float8_e4m3fn". Default "bfloat16".
     expert_parallel (bool): Whether vLLM runs expert parallel. Default False.
     layout (str): "pairs" (default) reshards on the trainer and sends trainer GPU k to vLLM rank k, so the trainer
-        GPUs must equal each replica's TP; it runs on any RCCL. "m2n" sends straight from the training split over
-        nccl_m2n, to any TP; it needs RCCL with nccl_m2n where both sides run (Dockerfile.maxtext builds it),
-        NCCL_M2N_LIBRARY, and cuMem and GIN on. The Qwen3-30B-A3B launcher picks m2n where the library is
-        installed and sets the rest.
+        GPUs must equal each replica's TP; it runs on any RCCL. "direct" sends each vLLM rank's shard in pieces
+        straight from the trainer GPUs that hold them, to any TP, also on any RCCL. "m2n" sends straight from the
+        training split over nccl_m2n, to any TP; it needs RCCL with nccl_m2n where both sides run
+        (Dockerfile.maxtext builds it), NCCL_M2N_LIBRARY, and cuMem and GIN on. The Qwen3-30B-A3B launcher picks
+        m2n where the library is installed and sets the rest.
 """
 
 from __future__ import annotations
@@ -88,8 +89,8 @@ class AqueductCheckpointEngine(CheckpointEngine):
         expert_parallel: bool = False,
         layout: str = "pairs",
     ):
-        if layout not in ("pairs", "m2n"):
-            raise ValueError(f"aqueduct: layout is 'pairs' or 'm2n', not {layout!r}")
+        if layout not in ("pairs", "direct", "m2n"):
+            raise ValueError(f"aqueduct: layout is 'pairs', 'direct' or 'm2n', not {layout!r}")
         self.bucket_size = bucket_size
         self.is_master = is_master
         self.model = model
@@ -112,16 +113,18 @@ class AqueductCheckpointEngine(CheckpointEngine):
                 jax.device_count(), self.rollout_tp, copies=self.replicas, vllm_ep=self.expert_parallel
             )
             sender = AqueductTransferEngine(
-                fleet, self.model, "", dtype=self.dtype, layout=self.layout, one_comm=self.layout == "pairs"
+                fleet, self.model, "", dtype=self.dtype, layout=self.layout, one_comm=self.layout != "m2n"
             )
-            if self.layout == "m2n":
-                # m2n reads each array's training split into the replicas' configs, which verl hands the
-                # rollout before the first send.
+            if self.layout != "pairs":
+                # direct and m2n read each array's training split into the replicas' configs, which verl hands
+                # the rollout before the first send.
                 from verl_hardware_plugin.accelerators.rocm.primus.maxtext.engine import training_session
 
                 session = training_session()
                 if session is None:
-                    raise RuntimeError("aqueduct: the m2n layout needs this process's MaxText training session")
+                    raise RuntimeError(
+                        f"aqueduct: the {self.layout} layout needs this process's MaxText training session"
+                    )
                 fleet.mesh = session.mesh
                 sender.configure(_live_params(session))
             self._sending = (fleet, sender)

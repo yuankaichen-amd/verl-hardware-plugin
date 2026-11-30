@@ -54,7 +54,7 @@ class _FakeJax(types.ModuleType):
 
 class _FakeSender:
     """Aqueduct's sender as far as the engine sees it: JAX process 0 configures every copy, at construction under
-    pairs and in `configure` under m2n."""
+    pairs and in `configure` under direct and m2n."""
 
     built: list = []
 
@@ -78,7 +78,7 @@ class _FakeSender:
 
     def configure(self, params):
         self.configured.append(params)
-        self._configure_copies("M2N_UID")
+        self._configure_copies("M2N_UID" if self.options[2] == "m2n" else "COMM_UID")
 
     def update_weights(self, params):
         self.sent.append(params)
@@ -193,25 +193,29 @@ def _patch_training_session(monkeypatch, session):
     monkeypatch.setattr(maxtext_engine, "training_session", lambda: session)
 
 
-def test_an_m2n_sender_configures_the_replicas_from_the_training_session_before_the_first_send(jax, monkeypatch):
+@pytest.mark.parametrize("layout,id_key,one_comm", [("direct", "COMM_UID", True), ("m2n", "M2N_UID", False)])
+def test_a_sender_that_reads_the_training_split_configures_the_replicas_before_the_first_send(
+    jax, monkeypatch, layout, id_key, one_comm
+):
     session = types.SimpleNamespace(mesh="the actor's mesh", stacked_weights=lambda: {"decoder": {"w": 1}})
     _patch_training_session(monkeypatch, session)
-    trainers, rollouts, metadata = _prepare_all(jax, layout="m2n")
+    trainers, rollouts, metadata = _prepare_all(jax, layout=layout)
 
     first = _FakeSender.built[0]
-    assert first.options == ("qwen3-30b-a3b", "bfloat16", "m2n", False)
+    assert first.options == ("qwen3-30b-a3b", "bfloat16", layout, one_comm)
     assert first.configured == [{"base.decoder.w": 1}] and first.fleet.mesh == "the actor's mesh"
     _init_all(trainers, rollouts, metadata)
     requests = [asyncio.run(engine.receive_weights(global_steps=1)) for engine in rollouts]
-    assert [request["init_info"]["config"]["M2N_UID"][:2] for request in requests] == ["00"] * TP + ["01"] * TP
+    assert [request["init_info"]["config"][id_key][:2] for request in requests] == ["00"] * TP + ["01"] * TP
 
 
-def test_m2n_without_a_training_session_is_refused(jax, monkeypatch):
+@pytest.mark.parametrize("layout", ["direct", "m2n"])
+def test_a_layout_that_reads_the_training_split_needs_a_training_session(jax, monkeypatch, layout):
     _patch_training_session(monkeypatch, None)
-    with pytest.raises(RuntimeError, match="training session"):
-        _engine(layout="m2n").prepare()
+    with pytest.raises(RuntimeError, match=f"the {layout} layout needs this process's MaxText training session"):
+        _engine(layout=layout).prepare()
 
 
 def test_an_unknown_layout_is_refused():
-    with pytest.raises(ValueError, match="'pairs' or 'm2n'"):
+    with pytest.raises(ValueError, match="'pairs', 'direct' or 'm2n'"):
         _engine(layout="blocks")

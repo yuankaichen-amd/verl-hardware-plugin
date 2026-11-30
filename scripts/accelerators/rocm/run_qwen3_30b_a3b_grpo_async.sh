@@ -20,6 +20,8 @@
 # instead of the nccl engine's full tensors. AQUEDUCT_LAYOUT picks the wire:
 #   m2n    nccl_m2n sends from the training split to any ROLLOUT_TP. The default where NCCL_M2N_LIBRARY names
 #          the library (Dockerfile.maxtext builds it); every Ray worker then gets the RCCL settings it needs.
+#   direct each vLLM rank's shard goes in pieces straight from the trainer GPUs holding them, to any ROLLOUT_TP,
+#          on any RCCL; it gets m2n's RCCL settings too.
 #   pairs  the default elsewhere: trainer GPU k sends to vLLM rank k, so the trainer GPUs must equal ROLLOUT_TP.
 set -euo pipefail
 
@@ -56,10 +58,11 @@ if [ "${CHECKPOINT_ENGINE}" = aqueduct ]; then
     +${ENGINE_KWARGS}.layout="${AQUEDUCT_LAYOUT}"
     +actor_rollout_ref.rollout.engine_kwargs.vllm.weight_transfer_config.backend=aqueduct
   )
-  if [ "${AQUEDUCT_LAYOUT}" = m2n ]; then
-    # nccl_m2n needs RCCL's cuMem path, and GIN for the GPU-initiated sends between nodes. Only m2n gets
-    # them: the pairs reshard between processes on a host faults with cuMem on. Quoted, since Ray's
-    # env_vars take strings only.
+  if [ "${AQUEDUCT_LAYOUT}" = m2n ] || [ "${AQUEDUCT_LAYOUT}" = direct ]; then
+    # nccl_m2n needs RCCL's cuMem path, and GIN for the GPU-initiated sends between nodes. Direct needs the
+    # same settings once its comm puts a trainer process and a vLLM rank on one node: without them RCCL's
+    # setup of that comm fails. Pairs gets none, since its reshard between processes on a host faults with
+    # cuMem on. Quoted, since Ray's env_vars take strings only.
     for kv in NCCL_CUMEM_ENABLE=1 NCCL_DMABUF_ENABLE=1 NCCL_ENV_PLUGIN=none NCCL_GIN_ENABLE=1 NCCL_GIN_TYPE=2; do
       EXTRA+=("+ray_kwargs.ray_init.runtime_env.env_vars.${kv%%=*}='${kv#*=}'")
     done
