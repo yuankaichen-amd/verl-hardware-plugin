@@ -22,6 +22,8 @@
 #          the library (Dockerfile.maxtext builds it); every Ray worker then gets the RCCL settings it needs.
 #   direct each vLLM rank's shard goes in pieces straight from the trainer GPUs holding them, to any ROLLOUT_TP,
 #          on any RCCL; it gets m2n's RCCL settings too.
+#   rail   trainer GPU k sends to one vLLM GPU, which forwards to every replica over the node's GPU links;
+#          ROLLOUT_NNODES=1, and the trainer GPUs must equal the rollout's.
 #   pairs  the default elsewhere: trainer GPU k sends to vLLM rank k, so the trainer GPUs must equal ROLLOUT_TP.
 set -euo pipefail
 

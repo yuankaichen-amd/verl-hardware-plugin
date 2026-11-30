@@ -29,10 +29,12 @@ Args (engine_kwargs["aqueduct"]):
     expert_parallel (bool): Whether vLLM runs expert parallel. Default False.
     layout (str): "pairs" (default) reshards on the trainer and sends trainer GPU k to vLLM rank k, so the trainer
         GPUs must equal each replica's TP; it runs on any RCCL. "direct" sends each vLLM rank's shard in pieces
-        straight from the trainer GPUs that hold them, to any TP, also on any RCCL. "m2n" sends straight from the
-        training split over nccl_m2n, to any TP; it needs RCCL with nccl_m2n where both sides run
-        (Dockerfile.maxtext builds it), NCCL_M2N_LIBRARY, and cuMem and GIN on. The Qwen3-30B-A3B launcher picks
-        m2n where the library is installed and sets the rest.
+        straight from the trainer GPUs that hold them, to any TP, also on any RCCL. "rail" sends trainer GPU k to
+        one vLLM GPU, which forwards over its node's GPU links to every replica, so the network carries one
+        replica's bytes; every replica must sit on one node, with as many GPUs in all as the trainer. "m2n" sends
+        straight from the training split over nccl_m2n, to any TP; it needs RCCL with nccl_m2n where both sides
+        run (Dockerfile.maxtext builds it), NCCL_M2N_LIBRARY, and cuMem and GIN on. The Qwen3-30B-A3B launcher
+        picks m2n where the library is installed and sets the rest.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import socket
 import sys
 from typing import Any
 
@@ -89,8 +92,8 @@ class AqueductCheckpointEngine(CheckpointEngine):
         expert_parallel: bool = False,
         layout: str = "pairs",
     ):
-        if layout not in ("pairs", "direct", "m2n"):
-            raise ValueError(f"aqueduct: layout is 'pairs', 'direct' or 'm2n', not {layout!r}")
+        if layout not in ("pairs", "direct", "rail", "m2n"):
+            raise ValueError(f"aqueduct: layout is 'pairs', 'direct', 'rail' or 'm2n', not {layout!r}")
         self.bucket_size = bucket_size
         self.is_master = is_master
         self.model = model
@@ -105,7 +108,7 @@ class AqueductCheckpointEngine(CheckpointEngine):
     def prepare(self) -> dict[str, Any]:
         """On a trainer worker, build the sender once; JAX process 0 reports every replica's config."""
         if not _on_trainer():
-            return {"side": "rollout"}
+            return {"side": "rollout", "host": socket.gethostname()}
         import jax
 
         if self._sending is None:
@@ -116,8 +119,8 @@ class AqueductCheckpointEngine(CheckpointEngine):
                 fleet, self.model, "", dtype=self.dtype, layout=self.layout, one_comm=self.layout != "m2n"
             )
             if self.layout != "pairs":
-                # direct and m2n read each array's training split into the replicas' configs, which verl hands
-                # the rollout before the first send.
+                # direct, rail and m2n read each array's training split into the replicas' configs, which verl
+                # hands the rollout before the first send.
                 from verl_hardware_plugin.accelerators.rocm.primus.maxtext.engine import training_session
 
                 session = training_session()
@@ -130,7 +133,7 @@ class AqueductCheckpointEngine(CheckpointEngine):
             self._sending = (fleet, sender)
         fleet, _ = self._sending
         configs = fleet.configs if jax.process_index() == 0 else None
-        return {"side": "trainer", "rollout_tp": self.rollout_tp, "configs": configs}
+        return {"side": "trainer", "rollout_tp": self.rollout_tp, "layout": self.layout, "configs": configs}
 
     @classmethod
     def build_topology(cls, actor_wg_world_size: int, rollout_world_size: int, metadata: list[dict]):
@@ -150,6 +153,12 @@ class AqueductCheckpointEngine(CheckpointEngine):
             raise ValueError(
                 f"aqueduct: {rollout_world_size} rollout workers are not {len(configs)} replicas x tp={tp}; set "
                 "engine_kwargs.aqueduct.replicas and rollout_tp to the rollout's"
+            )
+        hosts = sorted({m["host"] for m in rollouts})
+        if trainers[0]["layout"] == "rail" and len(hosts) > 1:
+            raise ValueError(
+                f"aqueduct: the rail layout forwards over one node's GPU links, so every replica must sit on one "
+                f"node; the rollout workers sit on {hosts}"
             )
         return {}, {"config": [configs[i // tp] for i in range(rollout_world_size)]}
 

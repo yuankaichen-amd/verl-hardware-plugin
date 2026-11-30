@@ -142,7 +142,7 @@ def test_each_rollout_worker_gets_its_replicas_config(jax):
 def test_only_jax_process_zero_reports_the_configs(jax):
     _, _, metadata = _prepare_all(jax)
     assert [m["configs"] is not None for m in metadata[:TRAINERS]] == [True] + [False] * (TRAINERS - 1)
-    assert metadata[TRAINERS:] == [{"side": "rollout"}] * (REPLICAS * TP)
+    assert [m["side"] for m in metadata[TRAINERS:]] == ["rollout"] * (REPLICAS * TP)
 
 
 def test_the_sender_is_built_once_and_sends_the_live_arrays(jax):
@@ -193,7 +193,9 @@ def _patch_training_session(monkeypatch, session):
     monkeypatch.setattr(maxtext_engine, "training_session", lambda: session)
 
 
-@pytest.mark.parametrize("layout,id_key,one_comm", [("direct", "COMM_UID", True), ("m2n", "M2N_UID", False)])
+@pytest.mark.parametrize(
+    "layout,id_key,one_comm", [("direct", "COMM_UID", True), ("rail", "COMM_UID", True), ("m2n", "M2N_UID", False)]
+)
 def test_a_sender_that_reads_the_training_split_configures_the_replicas_before_the_first_send(
     jax, monkeypatch, layout, id_key, one_comm
 ):
@@ -209,13 +211,30 @@ def test_a_sender_that_reads_the_training_split_configures_the_replicas_before_t
     assert [request["init_info"]["config"][id_key][:2] for request in requests] == ["00"] * TP + ["01"] * TP
 
 
-@pytest.mark.parametrize("layout", ["direct", "m2n"])
+@pytest.mark.parametrize("layout", ["direct", "rail", "m2n"])
 def test_a_layout_that_reads_the_training_split_needs_a_training_session(jax, monkeypatch, layout):
     _patch_training_session(monkeypatch, None)
     with pytest.raises(RuntimeError, match=f"the {layout} layout needs this process's MaxText training session"):
         _engine(layout=layout).prepare()
 
 
+def _replicas_on_two_nodes(jax, monkeypatch, layout):
+    """Every engine prepared, the last rollout worker moved to another node."""
+    _patch_training_session(monkeypatch, types.SimpleNamespace(mesh="m", stacked_weights=lambda: {}))
+    trainers, rollouts, metadata = _prepare_all(jax, layout=layout)
+    metadata[-1] = {**metadata[-1], "host": "another-node"}
+    return len(trainers), len(rollouts), metadata
+
+
+def test_rail_needs_every_replica_on_one_node(jax, monkeypatch):
+    with pytest.raises(ValueError, match="every replica must sit on one node"):
+        aq.AqueductCheckpointEngine.build_topology(*_replicas_on_two_nodes(jax, monkeypatch, "rail"))
+
+
+def test_the_other_layouts_take_replicas_on_several_nodes(jax, monkeypatch):
+    aq.AqueductCheckpointEngine.build_topology(*_replicas_on_two_nodes(jax, monkeypatch, "direct"))
+
+
 def test_an_unknown_layout_is_refused():
-    with pytest.raises(ValueError, match="'pairs', 'direct' or 'm2n'"):
+    with pytest.raises(ValueError, match="'pairs', 'direct', 'rail' or 'm2n'"):
         _engine(layout="blocks")
