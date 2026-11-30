@@ -47,7 +47,8 @@ verl_hardware_plugin/accelerators/rocm/
 
 ## Installation
 
-Two images, one per trainer. Both build vLLM from source against a ROCm torch.
+Two images, one per trainer. The Primus image builds vLLM from source against a ROCm torch; the
+MaxText image installs vLLM 0.33.0 from vLLM's ROCm wheels.
 
 ```bash
 cd scripts/accelerators/rocm/docker
@@ -56,7 +57,8 @@ docker build -f Dockerfile.maxtext -t verl-rocm-maxtext:v26.7 .   # FROM rocm/ja
 ```
 
 The MaxText image installs the ROCm 10 torch wheels with gfx942/gfx950 kernels next to JAX; torch
-in the same process carries the weight sync to vLLM.
+in the same process carries the weight sync to vLLM. It also builds RCCL with nccl_m2n for the
+aqueduct checkpoint engine's m2n layout (`--build-arg RCCL_M2N=0` keeps the base's RCCL).
 
 In the container, install verl and the plugin editable (the plugin loads through verl's
 `verl.plugins` entry point in every Ray worker) and point `PRIMUS_PATH` at a Primus checkout:

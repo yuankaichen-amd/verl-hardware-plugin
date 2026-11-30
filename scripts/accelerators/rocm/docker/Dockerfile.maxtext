@@ -3,9 +3,10 @@
 # Build:  docker build -f Dockerfile.maxtext -t verl-rocm-maxtext:v26.7 .
 #
 # The base is the public JAX image; it ships JAX and MaxText (/workspace/maxtext). Its torch is
-# replaced with the ROCm 10 wheel set (with gfx942/gfx950 kernels), then AITER and vLLM (the commit
-# verl's docker/rocm/Dockerfile.rocm pins) are built on it. Primus, verl and verl-hardware-plugin are
-# mounted and installed editable at run time; MAXTEXT_PATH points the engine at the image's MaxText.
+# replaced with the ROCm 10 wheel set (with gfx942/gfx950 kernels), installed with AITER and vLLM
+# 0.33.0 from vLLM's own ROCm wheels. RCCL with nccl_m2n is built for the aqueduct checkpoint
+# engine's m2n layout. Primus, verl and verl-hardware-plugin are mounted and installed editable at
+# run time; MAXTEXT_PATH points the engine at the image's MaxText.
 ARG BASE_IMAGE=rocm/jax-training:maxtext-v26.7
 FROM ${BASE_IMAGE}
 
@@ -16,62 +17,46 @@ ENV PYTORCH_ROCM_ARCH="gfx942;gfx950"
 ENV HIP_ARCHITECTURES=gfx942,gfx950
 ENV MAX_JOBS=32
 
-ARG PYTORCH_VERSION=2.12.0+rocm10.0.0
-RUN python -m pip uninstall -y torch torchvision torchaudio \
+# torch 2.13, AITER 0.1.26 and flash-attn 2.8.3 are what vLLM's ROCm image pins for 0.33.0. vLLM
+# 0.25 and later carry the weight-transfer API the aqueduct checkpoint engine drives. torch keeps
+# the base's ROCm 10.0 runtime, which JAX uses too.
+ARG VLLM_INDEX=https://wheels.vllm.ai/rocm/0.33.0/rocm100
+ARG TORCH_INDEX=https://stable.repo.amd.com/rocm/pytorch/whl-next/
+RUN python -m pip uninstall -y torch torchvision torchaudio amd-aiter aiter \
         amd-torch-device-gfx942 amd-torch-device-gfx950 \
         amd-torchvision-device-gfx942 amd-torchvision-device-gfx950 \
-    && python -m pip install --no-cache-dir \
-        --extra-index-url https://stable.repo.amd.com/rocm/pytorch/whl-next/ \
-        --pre \
-        torch==${PYTORCH_VERSION} \
-        amd-torch-device-gfx942==${PYTORCH_VERSION} \
-        amd-torch-device-gfx950==${PYTORCH_VERSION} \
-        torchaudio==2.11.0 \
-        torchvision==0.27 \
-        amd-torchvision-device-gfx942==0.27 \
-        amd-torchvision-device-gfx950==0.27
+    && python -m pip install --no-cache-dir --extra-index-url ${VLLM_INDEX} --extra-index-url ${TORCH_INDEX} \
+        "vllm==0.33.0+rocm100" "amd-aiter==0.1.26" "flash-attn==2.8.3" \
+        "torch[device-gfx942,device-gfx950]==2.13.0+rocm10.0.0" \
+        "torchvision[device-gfx942,device-gfx950]==0.28.0+rocm10.0.0" \
+        "torchaudio==2.11.0+rocm10.0.0"
 
-# AITER at the commit baked into rocm/primus:v26.7.
-ARG AITER_REPO=https://github.com/ROCm/aiter.git
-ARG AITER_COMMIT=0f3c58e6edb6754940bcf9fd5f09ccb6f389f52e
-# Build without isolation: an isolated build environment hides the venv's
-# rocm_sdk_core, so AITER's hipconfig call fails to find the ROCm version.
-# The clone is its own layer: it takes ~10 minutes on the compute nodes.
-RUN git clone --recursive ${AITER_REPO} /workspace/aiter \
-    && cd /workspace/aiter \
-    && git checkout ${AITER_COMMIT} \
-    && git submodule update --init --recursive
-
-# AITER_USE_SYSTEM_TRITON keeps the triton that torch pins. Kernels compile
-# on first use (PREBUILD_KERNELS=0): setup.py's prebuild branch references
-# `core` before defining it when pip only generates metadata.
-RUN pip uninstall -y aiter amd-aiter || true \
-    && pip install --no-cache-dir 'pybind11>=3.0.1' 'setuptools>=45' 'setuptools_scm[toml]>=6.2' \
-        wheel packaging psutil ninja pandas pyyaml einops matplotlib flydsl==0.1.7 \
-    && cd /workspace/aiter \
-    && AITER_USE_SYSTEM_TRITON=1 PREBUILD_KERNELS=0 \
-        pip install --no-cache-dir --no-build-isolation . \
-    && cd /workspace \
-    && rm -rf /workspace/aiter
-
-# vLLM, including the two ROCm patches from verl's Dockerfile.rocm.
-# https://github.com/verl-project/verl/blob/main/docker/rocm/Dockerfile.rocm
-ARG VLLM_TAG=18d87a87dc39c1a50f452b218fdcc3aeec48d18e
-RUN pip install --no-cache-dir setuptools_scm \
-    && git clone https://github.com/vllm-project/vllm /workspace/vllm \
-    && cd /workspace/vllm \
-    && git checkout ${VLLM_TAG} \
-    && sed -i 's|\(  // std::cout << "create_and_map:\)|#ifdef USE_ROCM\n  // ROCm: zero freshly mapped VRAM to avoid stale data (PR #44972)\n  CUDA_CHECK((CUresult)hipMemset(reinterpret_cast<void*>(d_mem), 0, size));\n  if (error_code != 0) {\n    return;\n  }\n#endif\n\1|' csrc/cumem_allocator.cpp \
-    && sed -i 's/layer\.w13_weight\.data = self\._maybe_pad_weight(layer\.w13_weight\.data)/layer.w13_weight.data.copy_(self._maybe_pad_weight(layer.w13_weight.data))/' \
-        vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py \
-    && sed -i 's/layer\.w2_weight\.data = self\._maybe_pad_weight(layer\.w2_weight\.data)/layer.w2_weight.data.copy_(self._maybe_pad_weight(layer.w2_weight.data))/' \
-        vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py \
-    && sed -i 's/return w13_weight\.contiguous(), w2_weight\.contiguous()/return w13_weight, w2_weight/' \
-        vllm/model_executor/layers/fused_moe/oracle/unquantized.py \
-    && pip install --no-cache-dir -r requirements/rocm.txt \
-    && MAX_JOBS=32 python3 setup.py develop --no-deps \
-    && pip uninstall -y tilelang \
-    && pip install --no-cache-dir --no-deps xgrammar==0.1.32
+# RCCL with nccl_m2n (ROCm/rocm-systems#16119), built against the image's ROCm and copied over the
+# RCCL that torch and JAX load, so one RCCL serves training, the rollout and the m2n wire.
+# RCCL_M2N=0 keeps the image's RCCL.
+ARG RCCL_M2N=1
+ARG RCCL_REF=da9c531dbd9ceb0243e5ebbd1e91384a40b13c4d
+RUN if [ "${RCCL_M2N}" = 1 ]; then set -e; \
+      git clone -q --filter=blob:none --no-checkout https://github.com/ROCm/rocm-systems.git /tmp/rocm-systems; \
+      cd /tmp/rocm-systems && git sparse-checkout set projects/rccl && git checkout -q ${RCCL_REF}; \
+      pip install --no-cache-dir 'cmake<4' ninja; \
+      R=$(rocm-sdk path --root); L=$R/lib/llvm/bin; \
+      [ -e $R/bin/amdllvm ] || ln -s ../lib/llvm/bin/amdllvm $R/bin/amdllvm; \
+      cmake -S projects/rccl -B /tmp/rccl-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_COMPILER=$L/amdclang++ -DCMAKE_C_COMPILER=$L/amdclang -DROCM_PATH=$R \
+        -DCMAKE_PREFIX_PATH=$R "-DGPU_TARGETS=${PYTORCH_ROCM_ARCH}" "-DAMDGPU_TARGETS=${PYTORCH_ROCM_ARCH}" \
+        -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/opt/rccl-m2n; \
+      cmake --build /tmp/rccl-build -j ${MAX_JOBS}; \
+      cmake --install /tmp/rccl-build; \
+      make -C projects/rccl/contrib/nccl_m2n -f Makefile.rocm -j ${MAX_JOBS} ROCM_PATH=$R \
+        NCCL_HOME=/opt/rccl-m2n RCCL_LIBDIR=/opt/rccl-m2n/lib "OFFLOAD_ARCH=${PYTORCH_ROCM_ARCH}" \
+        BUILDDIR=/opt/rccl-m2n/mk lib; \
+      for f in $R/lib/librccl.so.1 ${VIRTUAL_ENV}/lib/python3.12/site-packages/_rocm_sdk_libraries/lib/librccl.so.1; do \
+        cp /opt/rccl-m2n/lib/librccl.so.1 $f; \
+      done; \
+      rm -rf /tmp/rocm-systems /tmp/rccl-build; \
+    fi
+ENV NCCL_M2N_LIBRARY=/opt/rccl-m2n/mk/lib/libnccl_m2n.so
 
 # verl runtime dependencies (verl itself is mounted).
 RUN pip install --no-cache-dir \
@@ -104,7 +89,14 @@ ENV ROCM_SDK=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel
 RUN mkdir -p /opt/amdsmi_lib && ln -sf ${ROCM_SDK}/lib/libamd_smi.so* /opt/amdsmi_lib/
 ENV PYTHONPATH=${ROCM_SDK}/share/amd_smi:/workspace/maxtext/src
 ENV MAXTEXT_PATH=/workspace/maxtext
-ENV LD_LIBRARY_PATH=/opt/amdsmi_lib:${LD_LIBRARY_PATH}
+# The runtime ROCm (_rocm_sdk_core) goes ahead of devel's, as in verl's Dockerfile.rocm: vLLM
+# dlopens libtorch_cpu.so RTLD_GLOBAL before `import torch`, and devel's comgr/libLLVM next to
+# core's aborts the import ("Option 'spirv-expand-step' registered more than once").
+ENV ROCM_CORE=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_core
+ENV LD_LIBRARY_PATH=/opt/amdsmi_lib:${ROCM_CORE}/lib:${ROCM_CORE}/lib/rocm_sysdeps/lib:${LD_LIBRARY_PATH}
 
-RUN rm -rf /root/.cache /workspace/vllm/.git
+RUN python -c "import vllm, torch, jax; from importlib.metadata import version as v; \
+print(*[f'{p} {v(p)}' for p in ['vllm', 'torch', 'amd-aiter', 'jax', 'transformers', 'ray']], sep=' | ')" \
+    && ! pip check 2>/dev/null | grep -E '^vllm '
+RUN rm -rf /root/.cache
 CMD ["/usr/bin/bash"]
