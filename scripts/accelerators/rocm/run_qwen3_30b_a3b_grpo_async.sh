@@ -11,6 +11,9 @@
 # each GPU taking up to PPO_MAX_TOKEN_LEN_PER_GPU tokens per micro-batch.
 # MaxText: PRIMUS_CONFIG=configs/qwen3_30b_a3b_maxtext_grpo.yaml TRAIN_BATCH_SIZE=8 PPO_MINI_BATCH_SIZE=8;
 # the mini-batch (prompts * ROLLOUT_N) must fill the YAML's compiled batch of 64 sequences.
+# NUM_WARMUP_BATCHES (1 by default) is how many batches vLLM generates ahead of the trainer. With 0 and
+# PARAMETER_SYNC_STEP=1 the loop is synchronous: generation and training take turns, every batch comes
+# from the latest weights, and each weight update sits between them.
 # TRAINER_NNODES x TRAINER_GPUS_PER_NODE and ROLLOUT_NNODES x ROLLOUT_GPUS_PER_NODE size the two sides
 # (1 x 8 each by default); the rollout runs ROLLOUT_GPUS / ROLLOUT_TP vLLM replicas.
 # CHECKPOINT_ENGINE=aqueduct (MaxText only) syncs each trainer GPU's own shard into vLLM with rocm_aqueduct
@@ -66,7 +69,7 @@ fi
 python3 -m verl_hardware_plugin.accelerators.rocm.launch "${PRIMUS_CONFIG}" \
   trainer.v1.trainer_mode=separate_async \
   trainer.v1.separate_async.parameter_sync_step="${PARAMETER_SYNC_STEP:-1}" \
-  trainer.v1.separate_async.num_warmup_batches=1 \
+  trainer.v1.separate_async.num_warmup_batches="${NUM_WARMUP_BATCHES:-1}" \
   actor_rollout_ref.hybrid_engine=false \
   algorithm.adv_estimator=grpo \
   algorithm.use_kl_in_reward=false \
