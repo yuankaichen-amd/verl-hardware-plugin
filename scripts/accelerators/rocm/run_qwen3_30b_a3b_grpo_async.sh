@@ -19,12 +19,14 @@
 # CHECKPOINT_ENGINE=aqueduct (MaxText only) syncs each trainer GPU's own shard into vLLM with rocm_aqueduct
 # instead of the nccl engine's full tensors. AQUEDUCT_LAYOUT picks the wire:
 #   m2n    nccl_m2n sends from the training split to any ROLLOUT_TP. The default where NCCL_M2N_LIBRARY names
-#          the library (Dockerfile.maxtext builds it); every Ray worker then gets the RCCL settings it needs.
+#          the library (Dockerfile.maxtext builds it).
 #   direct each vLLM rank's shard goes in pieces straight from the trainer GPUs holding them, to any ROLLOUT_TP,
-#          on any RCCL; it gets m2n's RCCL settings too.
+#          on any RCCL.
 #   rail   trainer GPU k sends to one vLLM GPU, which forwards to every replica over the node's GPU links;
-#          ROLLOUT_NNODES=1, and the trainer GPUs must equal the rollout's.
+#          ROLLOUT_NNODES=1, and the trainer GPUs must equal the rollout's. vLLM then defaults to 0.7 of each
+#          GPU instead of 0.8, to leave its transfer room.
 #   pairs  the default elsewhere: trainer GPU k sends to vLLM rank k, so the trainer GPUs must equal ROLLOUT_TP.
+# Every layout gives each Ray worker the RCCL settings m2n needs.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -60,15 +62,20 @@ if [ "${CHECKPOINT_ENGINE}" = aqueduct ]; then
     +${ENGINE_KWARGS}.layout="${AQUEDUCT_LAYOUT}"
     +actor_rollout_ref.rollout.engine_kwargs.vllm.weight_transfer_config.backend=aqueduct
   )
-  if [ "${AQUEDUCT_LAYOUT}" = m2n ] || [ "${AQUEDUCT_LAYOUT}" = direct ]; then
-    # nccl_m2n needs RCCL's cuMem path, and GIN for the GPU-initiated sends between nodes. Direct needs the
-    # same settings once its comm puts a trainer process and a vLLM rank on one node: without them RCCL's
-    # setup of that comm fails. Pairs gets none, since its reshard between processes on a host faults with
-    # cuMem on. Quoted, since Ray's env_vars take strings only.
-    for kv in NCCL_CUMEM_ENABLE=1 NCCL_DMABUF_ENABLE=1 NCCL_ENV_PLUGIN=none NCCL_GIN_ENABLE=1 NCCL_GIN_TYPE=2; do
-      EXTRA+=("+ray_kwargs.ray_init.runtime_env.env_vars.${kv%%=*}='${kv#*=}'")
-    done
+  if [ "${AQUEDUCT_LAYOUT}" = rail ]; then
+    # Rail's receive into two TP=4 replicas of Qwen3-30B-A3B peaks at 35.9 GiB per GPU (its buffers and the
+    # parameters rebuilt from them), more than 0.8 leaves beside vLLM once RCCL's cuMem buffers are in; the
+    # first sync then fails with HSA_STATUS_ERROR_OUT_OF_RESOURCES (HIP error 701). This workload's KV cache
+    # needs far less than 0.7.
+    ROLLOUT_GPU_MEMORY_UTILIZATION="${ROLLOUT_GPU_MEMORY_UTILIZATION:-0.7}"
   fi
+  # nccl_m2n needs RCCL's cuMem path, and GIN for the GPU-initiated sends between nodes. Direct needs the same
+  # settings once its comm puts a trainer process and a vLLM rank on one node: without them RCCL's setup of
+  # that comm fails. Every layout gets them, since vLLM also generates faster with them. Quoted, since Ray's
+  # env_vars take strings only.
+  for kv in NCCL_CUMEM_ENABLE=1 NCCL_DMABUF_ENABLE=1 NCCL_ENV_PLUGIN=none NCCL_GIN_ENABLE=1 NCCL_GIN_TYPE=2; do
+    EXTRA+=("+ray_kwargs.ray_init.runtime_env.env_vars.${kv%%=*}='${kv#*=}'")
+  done
 fi
 
 python3 -m verl_hardware_plugin.accelerators.rocm.launch "${PRIMUS_CONFIG}" \
