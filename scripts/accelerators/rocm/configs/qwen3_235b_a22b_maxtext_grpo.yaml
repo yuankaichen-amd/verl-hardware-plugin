@@ -1,0 +1,52 @@
+# Qwen3-235B-A22B GRPO with the Primus MaxText (JAX) trainer on 32 GPUs (4 nodes).
+#   TRAINER_NNODES=4 PRIMUS_CONFIG=.../qwen3_235b_a22b_maxtext_grpo.yaml run_qwen3_30b_a3b_grpo_async.sh
+# A training mini-batch is num_devices * per_device_batch_size * gradient_accumulation_steps
+# sequences (32 * 1 * 2 = 64 = ppo_mini_batch_size * rollout.n), each padded to max_target_length.
+work_group: verl
+user_name: ${USER:verl}
+exp_name: qwen3_235b_a22b_maxtext_grpo
+workspace: ${PRIMUS_WORKSPACE:/tmp/verl-maxtext}
+
+modules:
+  pre_trainer:
+    framework: maxtext
+    config: pre_trainer.yaml
+    model: qwen3_30B_A3B.yaml
+    overrides:
+      run_name: qwen3_235b_a22b_grpo
+      base_output_directory: ${PRIMUS_WORKSPACE:/tmp/verl-maxtext}
+      steps: 100000
+      learning_rate: 1.0e-6
+      warmup_steps_fraction: 0.0
+      profiler: ""
+      shardy: true
+
+      tokenizer_path: ${MODEL_PATH:Qwen/Qwen3-235B-A22B}
+      dataset_type: synthetic
+      enable_checkpointing: false
+      async_checkpointing: false
+
+      # One mesh over all 32 trainer GPUs, every parameter sharded 32 ways (~16 bytes/parameter is
+      # ~117 GB per GPU). Expert parallelism alone would replicate the ~8B attention and embedding
+      # parameters (~130 GB per GPU with fp32 master weights and Adam). FSDP 4 x expert 8 would shard
+      # 32 ways too and load faster, but XLA's SPMD partitioner aborts compiling its train step
+      # ("ReplicateOnLastTileDim should not be called for HloShardingV3"), so FSDP-32 it is.
+      num_slices: 1
+      dcn_data_parallelism: -1
+      dcn_fsdp_parallelism: 1
+      ici_fsdp_parallelism: -1
+      ici_data_parallelism: 1
+      ici_expert_parallelism: 1
+
+      max_target_length: 5120
+      per_device_batch_size: 1
+      gradient_accumulation_steps: 2
+      remat_policy: full
+      # fp32 master weights (~117 GB/GPU of state) plus the ~104 GB the train step needs as scratch
+      # do not fit a 192 GB MI300X. bf16 weights, gradients and Adam moments halve the state; small
+      # updates round away in bf16, which is acceptable for timing runs but not for real training.
+      weight_dtype: bfloat16
+      sparse_matmul: false
+      megablox: false
+      capacity_factor: -1
+      model_name: qwen3-235b-a22b
